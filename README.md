@@ -10,13 +10,13 @@ request at a time. It sends a prompt and prints the answer.
 > **Unofficial.** A personal learning project, not affiliated with or endorsed
 > by Mistral AI or any other provider. Shared as is, without warranty of any
 > kind (see [LICENSE](LICENSE)). The script sends your prompts to Mistral's
-> API, which may be billed to your own account, and model output can be wrong.
+> API, which is billed to your own account, and model output can be wrong.
 > Do not send confidential documents or personal data you are not allowed to
 > share.
 
 | File | What it is |
 |---|---|
-| `mis_ask.py` | the script: asks Mistral Large, GLM 5.3, GLM 5.3 Flash, DeepSeek V4.1 Flash or Mistral Small |
+| `mis_ask.py` | the script: asks Mistral Large, GLM 5.4, GLM 5.3 Flash, DeepSeek V4.1 Flash or Mistral Small |
 | `lib/cli_common.py` | what the script leans on: the common options, reading the prompt, the y/n question, saving, the YAML header, the log and the error messages |
 
 Only the answer goes to standard output. The status lines and the model's
@@ -53,17 +53,17 @@ itself.
 
 - Python 3.10 or newer
 - the folder `lib/` with `cli_common.py` beside `mis_ask.py`
-- the `mistralai` package, version 3
-- your own API key from [console.mistral.ai](https://console.mistral.ai) (API
-  use may be billed)
+- the `mistralai` package, 3.11 or newer, below 4
+- your own API key from [console.mistral.ai](https://console.mistral.ai), on
+  an account that pays for API use (see [The API key](#the-api-key))
 - only for `-a`: [Ollama](https://ollama.com), running, with a local model
   (see [Naming saved answers](#naming-saved-answers)); without it,
   `-a` names the file by the date and time
 
 `lib/cli_common.py` needs nothing beyond the standard library.
 
-Written and tested on macOS (Apple silicon) with Python 3.13, `mistralai` 3.7
-and Ollama 0.40.1. It has not been tried on Linux or Windows: the commands for
+Written and tested on macOS (Apple silicon) with Python 3.13, `mistralai` 3.11
+and Ollama 0.40.19. It has not been tried on Linux or Windows: the commands for
 bash and PowerShell below are given as a help, untested.
 
 Make a virtual environment and install the package:
@@ -73,20 +73,44 @@ python3 -m venv .venv
 ```
 
 ```bash
-.venv/bin/pip install "mistralai>=3,<4"
+.venv/bin/pip install "mistralai>=3.11,<4"
 ```
 
-On Windows: `.venv\Scripts\pip install "mistralai>=3,<4"`.
+On Windows: `.venv\Scripts\pip install "mistralai>=3.11,<4"`.
 
 ## The API key
 
-At [console.mistral.ai](https://console.mistral.ai), choose a plan first:
-Experiment (free, with low limits) or Scale (paid by use). Then make a key
-under API Keys. On the Experiment plan, Mistral may use what you send through
-the API to train its models, unless you turn that off under Admin → Privacy.
+Make a key under API Keys at [console.mistral.ai](https://console.mistral.ai).
+API use is billed: the key works once the account has pay-as-you-go credits or
+a plan that includes API use. On Mistral's free plan a key can be made, but
+requests with it are refused with HTTP 402 (so Mistral's documentation said in
+December 2026). Plans and prices change, so check them in the console before
+you start, and read the data-use terms of your plan: whether what you send may
+be used to train Mistral's models, and how to opt out.
 
 The script reads the key from the environment variable `MISTRAL_API_KEY`.
-Never put the key in the code.
+Never put the key in the code. To set it for this terminal without it showing
+on the screen or in the shell history:
+
+zsh (macOS):
+
+```zsh
+read -rs "MISTRAL_API_KEY?Key: " && export MISTRAL_API_KEY
+```
+
+bash (Linux):
+
+```bash
+read -rsp "Key: " MISTRAL_API_KEY && export MISTRAL_API_KEY
+```
+
+PowerShell 7 (Windows):
+
+```powershell
+$env:MISTRAL_API_KEY = Read-Host "Key" -MaskInput
+```
+
+The key is then set until the terminal is closed.
 
 ## Running it
 
@@ -117,7 +141,7 @@ still go to `data/` beside the script.
 | `-m` | Model at Mistral | `-e 1` | `-e 2` | `-e 3` |
 |---|---|---|---|---|
 | `ml` (default) | `mistral-large-latest` (Mistral Large, now Large 4) | low | medium | high |
-| `glm` | `zai-glm-5-3` (GLM 5.3) | low | high | high |
+| `glm` | `zai-glm-5-4` (GLM 5.4) | low | high | max |
 | `flashg` | `zai-glm-5-3-flash` (GLM 5.3 Flash) | low | high | high |
 | `flashd` | `deepseek-v4-1-flash-1017` (DeepSeek V4.1 Flash) | low | high | high |
 | `small` | `mistral-small-latest` (Mistral Small 4) | none | high | high |
@@ -128,9 +152,25 @@ DeepSeek V4.1 Flash is a public preview at Mistral, so it may change or go
 away at short notice. Not every account may have every model; an error from
 the API says so.
 
+GLM 5.4 took the place of GLM 5.3 under `glm`. At `-e 3` it gets `max`, the
+most thinking, which can take many minutes. The script waits up to 15 minutes
+for a model that thinks (3 without thinking), and longer in proportion with a
+higher `--max`.
+
 Before anything is sent, the effort is checked against the installed
 `mistralai` package, so a level the package does not know is never dropped
 without a word.
+
+Mistral can watermark the text it generates, an imperceptible statistical
+mark its detection tools look for, but only when a request asks for it.
+`mis_ask.py` sends `watermarking` with every request, set by `WATERMARKING`
+near the top of the script: `False`, so the answers are not marked. The
+parameter came in `mistralai` 3.11; with an older package the script stops
+before anything is sent. The file name from Mistral Small (`-A`) is asked
+for with `watermarking` false too (`MISTRAL_NAME_WATERMARKING` in
+`lib/cli_common.py`). With `-x`, the YAML header says `watermarking: true`
+when it is on, and has no such field when it is off. See
+[Mistral's page on watermarking](https://docs.mistral.ai/inference/watermarking).
 
 ## Examples
 
@@ -167,7 +207,7 @@ Save the answer, with nothing else in the file:
 ```
 
 Save it as `data/answers/river.md` as well, with YAML frontmatter on top, from
-GLM 5.3 at the most effort:
+GLM 5.4 at the most effort, `max`:
 
 ```bash
 ./mis_ask.py -m glm -e 3 -x -o river "What is the name of the river in Paris?"
@@ -207,19 +247,19 @@ starts with `-` needs `--` before it.
 | Option | What it does |
 |---|---|
 | `-m NAME` | the model: `ml` (default), `glm`, `flashg`, `flashd` or `small`; see [The models](#the-models) |
-| `-e N` | the effort: `1` least, `2` standard (the default), `3` most; what each number sends to each model is in the table above. The names the model takes (`none`, `low`, `medium`, `high`) work too |
+| `-e N` | the effort: `1` least, `2` standard (the default), `3` most; what each number sends to each model is in the table above. The names the model takes (`none`, `low`, `medium`, `high`, `max`) work too |
 | `-s TEXT` | a system prompt; from a file: `-s "$(< file.md)"` |
 | `-u FILE` | the prompt from a file, in place of the argument; text piped in is then the document |
 | `-t` | show the model's thinking on the screen; with `-o`, `-a` or `-A` it is saved too, folded under the answer |
 | `-y` | send without asking, also above 3,000 characters (the system prompt included) |
-| `-x` | YAML frontmatter above the answer: date, model, effort, status, tokens, and the start of the prompt and of the system prompt; with `-u` also the prompt file and its SHA-256, and with a document piped in, its SHA-256. Write `--yaml` with two dashes: `-yaml` is read as `-y -a …` |
+| `-x` | YAML frontmatter above the answer: date, model, effort, status, tokens, and the start of the prompt and of the system prompt; with `-u` also the prompt file and its SHA-256, and with a document piped in, its SHA-256; with `WATERMARKING` on, `watermarking: true`. Write `--yaml` with two dashes: `-yaml` is read as `-y -a …` |
 | `-o NAME` | save the answer as `data/answers/NAME` too (`.md` added when `NAME` has no suffix; a name with a folder in it is used as written) |
 | `-a` | save it in `data/answers`, named by a local model in Ollama; see [Naming saved answers](#naming-saved-answers) |
 | `-A` | as `-a`, but named in English by Mistral Small, in one more (small) API call; the start of the prompt goes to Mistral |
 | `-q` | with `-o`, `-a` or `-A`: save the answer without printing it |
 | `-l [N]` | add an entry to `data/log.md` (`-l 2`: `log2.md`, and so on): the date and model, the command, the first 240 characters of the prompt and of the answer, and their lengths |
 | `-L [N]` | as `-l`, and the same entry as plain text in `data/log.txt`, to paste into Word or read in a plain editor |
-| `--max N` | the cap on the reply in tokens, thinking included: 12,000 unless given |
+| `--max N` | the cap on the reply in tokens, thinking included: 32,000 unless given |
 | `-p N` | options typed often, by number, set in `lib/cli_common.py` and shown by `-h`: `-p 1` the most thinking (`-e 3`), `-p 2` a documented run (`-l -x`), `-p 3` both, `-p 4` Mistral Small at the least thinking, `-p 5` Mistral Large at the most. An option after `-p` overrides it, and `-l` logs the options, not `-p` |
 | `--version` | the script's version and date |
 
@@ -274,10 +314,11 @@ other providers can use them and behave the same.
 
 ## Privacy and cost
 
-- Everything `mis_ask.py` sends goes to Mistral's API and counts against your
+- Everything `mis_ask.py` sends goes to Mistral's API and is billed to your
   account.
-- On Mistral's free Experiment plan, what you send may be used to train
-  Mistral's models unless you turn it off (see [The API key](#the-api-key)).
+- Whether what you send may be used to train Mistral's models depends on the
+  data-use terms of your plan; read them, and opt out where you can (see
+  [The API key](#the-api-key)).
 - With `-A`, the start of the prompt also goes to Mistral Small, which names
   the file, in one more API call. With `-a`, the file is named by the local
   model in Ollama, and the prompt does not leave the machine for that.

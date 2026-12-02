@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-# version = "1"
-# date = 2026-11-15
+# version = "2"
+# date = 2026-12-02
 #
 # Unofficial: not affiliated with or endorsed by Mistral AI. A personal learning
 # project, shared as is, without warranty of any kind. It sends your prompts to
-# Mistral's API, which may be billed to your own account, and model output can
-# be wrong.
+# Mistral's API, which is billed to your own account, and model output can be
+# wrong.
 # Written and tested on macOS (Apple silicon, zsh) only; not tried on Linux or
 # Windows.
 # AI helped with parts of this code.
@@ -23,15 +23,20 @@ Each run is one request on its own, not a chat: nothing from earlier runs is
 kept or sent. The model gets the system prompt (-s), the prompt and any
 document piped in, and nothing else.
 
-Needs Python 3.10 or newer, the mistralai package (version 3)
+Needs Python 3.10 or newer, the mistralai package (3.11 or newer, below 4)
 and the folder lib/ with cli_common.py beside this file.
 
-    python3 -m pip install "mistralai>=3,<4"
+    python3 -m pip install "mistralai>=3.11,<4"
 
 The key is read from the environment variable MISTRAL_API_KEY. Get a key at
-console.mistral.ai; API use may be billed.
+console.mistral.ai. API use is billed: the account needs pay-as-you-go
+credits or a plan that includes API use.
 
 Do not paste an API key directly into the code.
+
+Mistral can watermark the text it generates, for its detection tools; it
+does so only when a request asks for it. WATERMARKING under Settings is
+False and is sent with every request, so the answers are not watermarked.
 
 A few ways to run it:
 - Type ./mis_ and press Tab to autocomplete the name.
@@ -80,15 +85,16 @@ Options:
     -m  the model; without -m, DEFAULT_MODEL near the top of this file:
         ml      Mistral Large, the newest: mistral-large-latest, which is
                 Large 4 now
-        glm     GLM 5.3
+        glm     GLM 5.4
         flashg  GLM 5.3 Flash
         flashd  DeepSeek V4.1 Flash, a public preview at Mistral that may
                 change or go away at short notice
         small   Mistral Small 4
     -e  one scale for all the scripts here: 1 least, 2 standard (the default),
         3 most. What 1, 2 and 3 send to each model is in MODELS, under Models
-        below; -h shows it too. The names low, medium, high and none work too,
-        where the model takes them
+        below; -h shows it too. The names low, medium, high, max and none work
+        too, where the model takes them. GLM 5.4 at -e 3 (max) thinks the most
+        and can take many minutes
     -s  (--system) a system prompt, as text; from a file:
         -s "$(< my_system_prompt.md)"
     -u  (--user) the prompt from a file (UTF-8 text) in place of the argument,
@@ -104,7 +110,7 @@ Options:
         properties): date, model, effort, status, tokens, and the start of the
         prompt and of the system prompt. With -u also the prompt file and its
         SHA-256, and with a document piped in, its SHA-256 (as shasum -a 256
-        FILE gives it).
+        FILE gives it). With WATERMARKING on, also watermarking: true.
         Without -x, the answer alone. Write --yaml with two dashes: -yaml with
         one is read as -y -a ... and stops with an error
     -o  save the answer as FILENAME in OUTPUT_DIR (see Settings) as well as
@@ -153,6 +159,8 @@ or empty).
 # =============================================================================
 
 import argparse
+import enum
+import inspect
 import os
 import sys
 import typing
@@ -172,8 +180,8 @@ if sys.version_info < (3, 10):
 try:
     from mistralai.client import Mistral
 except ImportError:
-    sys.exit(f'{Path(__file__).name} needs the mistralai package, version 3: '
-             'python3 -m pip install "mistralai>=3,<4"')
+    sys.exit(f'{Path(__file__).name} needs the mistralai package, 3.11 or newer: '
+             'python3 -m pip install "mistralai>=3.11,<4"')
 
 # 3. lib/cli_common.py, beside this script. It holds what the scripts share: the
 #    common options, saving (-o, -a, -A), reading the prompt, the y/n question,
@@ -207,7 +215,7 @@ except ModuleNotFoundError as e:
 # The model used when -m is not given: a name from MODELS (ml, glm ...) or its
 # model id (mistral-large-latest ...). A model that is not in MODELS needs a line there.
 DEFAULT_MODEL = "ml"
-MAX_TOKENS = 12_000          # one reply, thinking included; --max overrides it
+MAX_TOKENS = 32_000          # one reply, thinking included; --max overrides it
 # Ask y/n above this many characters in the prompt, the system prompt included.
 ASK_ABOVE_PROMPT_CHARS = 3_000
 # How many characters of the prompt and of the answer -l writes to the log.
@@ -218,6 +226,12 @@ LOG_DIR = Path(__file__).resolve().parent / "data"
 # Where -o, -a and -A save the answers: data/answers beside this script. Any path
 # works, e.g. Path.cwd() for the folder you run the script from; it is made if needed.
 OUTPUT_DIR = Path(__file__).resolve().parent / "data" / "answers"
+# Watermarking: Mistral can put an imperceptible statistical mark in the text
+# it generates, which its detection tools look for. It is off unless a request
+# asks for it. False is sent with every request all the same, so it stays off
+# should the default change; True asks for the mark. Mistral's pages show only
+# true: https://docs.mistral.ai/inference/watermarking. Needs mistralai 3.11.
+WATERMARKING = False
 
 
 # =============================================================================
@@ -246,10 +260,11 @@ MODELS = {
     # effort is sent. The preview's none is now low, and Mistral calls medium the
     # level for everyday tasks.
     "ml":     Model("mistral-large-latest", ["low", "medium", "high"], ("low", "medium", "high")),
-    # GLM 5.3 always thinks. Mistral also takes max; this script stops at high.
-    "glm":    Model("zai-glm-5-3",          ["low", "high"],           ("low", "high", "high")),
-    # GLM 5.3 Flash works like glm. Mistral and Z.ai list low, high and max, and
-    # Z.ai uses max when no effort is sent.
+    # GLM 5.4 (mistral.ai/news/glm-5-4): low, high and max. -e 3 sends max, the
+    # most thinking and the slowest; it has been tried with a real call.
+    "glm":    Model("zai-glm-5-4",          ["low", "high", "max"],    ("low", "high", "max")),
+    # GLM 5.3 Flash: low and high here, as GLM 5.3 had. Mistral and Z.ai list low,
+    # high and max, and Z.ai uses max when no effort is sent.
     "flashg": Model("zai-glm-5-3-flash",    ["low", "high"],           ("low", "high", "high")),
     # DeepSeek V4.1 Flash is a public preview at Mistral, so its id and behaviour
     # may change, or it may disappear, at short notice.
@@ -272,12 +287,13 @@ def build_parser() -> argparse.ArgumentParser:
     groups = option_groups(parser)   # the groups -h shows: model, prompt, answer
     model = groups["model"]
     model.add_argument("-m", "--model", choices=MODELS, default=DEFAULT_MODEL,
-                       help=f"ml Mistral Large (now Large 4), glm GLM 5.3, flashg GLM 5.3 "
+                       help=f"ml Mistral Large (now Large 4), glm GLM 5.4, flashg GLM 5.3 "
                             f"Flash, flashd DeepSeek V4.1 Flash (a preview at Mistral, may "
                             f"change soon), small Small 4; default {DEFAULT_MODEL}")
     # Built from MODELS, so the help always shows what -e 1, 2 and 3 send.
     sent = ", ".join(f"{name} {'/'.join(s or '-' for s in m.scale)}" for name, m in MODELS.items())
-    model.add_argument("-e", "--effort", choices=["1", "2", "3", "high", "medium", "low", "none"],
+    model.add_argument("-e", "--effort",
+                       choices=["1", "2", "3", "max", "high", "medium", "low", "none"],
                        default="2",
                        help=f"1 least, 2 standard (default), 3 most; sent as {sent}; "
                             f"the names are sent as given, where the model takes them")
@@ -289,7 +305,7 @@ def build_parser() -> argparse.ArgumentParser:
         thinking_help="show the model's thinking on the screen (stderr); "
                       "with -o, -a or -A also saved in the file",
         yaml_fields="date, model, effort, status, tokens, prompt, system prompt, "
-                    "-u file and SHA-256, document SHA-256",
+                    "-u file and SHA-256, document SHA-256, watermarking when on",
         max_help=f"cap on the reply in tokens, thinking included (default {MAX_TOKENS:,})")
     return parser
 
@@ -299,7 +315,10 @@ def build_parser() -> argparse.ArgumentParser:
 # =============================================================================
 
 def _literals(t) -> list:
-    """Every string literal in a (nested) Union/Literal type."""
+    """Every string literal in a (nested) Union/Literal type, or the string
+    values of an Enum, should a later SDK give the effort names as one."""
+    if isinstance(t, type) and issubclass(t, enum.Enum):
+        return [m.value for m in t if isinstance(m.value, str)]
     out = []
     for a in typing.get_args(t):
         out += [a] if isinstance(a, str) else _literals(a)
@@ -331,6 +350,19 @@ def read_content(content) -> tuple[str, str]:
                     if _get(c, "type") == "thinking"]
     answer, inline = split_think(answer)
     return answer, "\n\n".join(t for t in thinking + [inline] if t)
+
+
+def reasoning_tokens(usage) -> int | None:
+    """The thinking tokens in the reply's usage, or None. In mistralai 3.7 to
+    3.11 (checked again with 3.11.0) completion_tokens_details is not a field of
+    UsageInfo but an extra one, in model_extra. It is read as an attribute first,
+    so it stays found if a later SDK makes it a field, and from model_extra after
+    that. It may be a dict or an object."""
+    details = getattr(usage, "completion_tokens_details", None)
+    if details is None:
+        details = (getattr(usage, "model_extra", None) or {}).get("completion_tokens_details")
+    return (details.get("reasoning_tokens") if isinstance(details, dict)
+            else getattr(details, "reasoning_tokens", None))
 
 
 # =============================================================================
@@ -371,11 +403,23 @@ def main() -> int:
             known = _literals(_RE)
         except ImportError:
             known = []
+        # No names at all: an SDK without the type (mistralai 2.0.0), or one that
+        # gives the names in a form _literals() does not read. The effort cannot
+        # be checked then, and stopping is safer than a level not asked for.
+        if not known:
+            sys.exit(f"The installed mistralai does not say which effort levels it knows, "
+                     f"so effort {effort!r} could be dropped without a word. mistralai 3.11 or newer "
+                     f"is needed; if it is installed, this check needs updating for it. "
+                     f"Nothing was sent.")
         if effort not in known:
             sys.exit(f"The installed mistralai does not list effort {effort!r}, so it could be "
                      f"dropped without a word. Upgrade mistralai. Nothing was sent.")
 
-    timeout_ms = 300_000 if effort not in (None, "none") else 100_000   # thinking takes longer
+    # How long to wait for the answer at the full MAX_TOKENS: 15 min when the model
+    # thinks, 3 min when it does not (5 min and 100 s at 12,000 tokens before). Too
+    # short loses an answer that may be billed all the same; too long costs
+    # nothing, and Ctrl-C stops the wait.
+    timeout_ms = 900_000 if effort not in (None, "none") else 180_000
     # A higher --max gets more time, in proportion.
     timeout_ms = int(timeout_ms * max(1, cap / MAX_TOKENS))
 
@@ -383,6 +427,14 @@ def main() -> int:
     key = os.environ.get("MISTRAL_API_KEY", "").strip()
     if not key:
         sys.exit("MISTRAL_API_KEY is not set: export MISTRAL_API_KEY=... in this terminal first.")
+    # The SDK does not retry by default, so one run sends at most one request.
+    client = Mistral(api_key=key, timeout_ms=timeout_ms)
+    # watermarking (WATERMARKING in Settings) goes with every request. An SDK older
+    # than 3.11 does not know it and would stop the call with a TypeError, so
+    # that is checked here, before the prompt is read or anything is sent.
+    if "watermarking" not in inspect.signature(client.chat.complete).parameters:
+        sys.exit("The installed mistralai cannot send watermarking; it needs 3.11 or "
+                 'newer: python3 -m pip install -U "mistralai>=3.11,<4". Nothing was sent.')
     # The argument or the -u file, if any, is the instruction, and text piped in is
     # the document it applies to. With neither, the prompt is read from the keyboard
     # (typed or pasted, ended with Ctrl-D).
@@ -404,13 +456,11 @@ def main() -> int:
         confirm_send(chars, model.id)
 
     # --- Send ----------------------------------------------------------------
-    # The SDK does not retry by default, so one run sends at most one request.
-    client = Mistral(api_key=key, timeout_ms=timeout_ms)
-
     print(f"\nSending {len(user_prompt):,} chars to {model.id} (effort {effort or '-'}"
           + (f" from -e {args.effort}" if scaled else "")
           + (f", system prompt {len(system_prompt):,}" if system_prompt else "")
-          + (f", cap {cap:,}" if args.max else "") + ")...",
+          + (f", cap {cap:,}" if args.max else "")
+          + (", watermarked" if WATERMARKING else "") + ")...",
           file=sys.stderr)
     # reasoning_effort is sent only when there is an effort. typing.Any, because a type
     # checker cannot tell which parameter each key in ** goes to, so it checks them all.
@@ -420,6 +470,7 @@ def main() -> int:
             model=model.id,
             max_tokens=cap,
             messages=messages,
+            watermarking=WATERMARKING,
             **effort_arg,
         )
     except KeyboardInterrupt:   # Ctrl-C while waiting: one line, not a traceback
@@ -455,9 +506,7 @@ def main() -> int:
     usage = response.usage
     tokens_in = getattr(usage, "prompt_tokens", None)
     tokens_out = getattr(usage, "completion_tokens", None)
-    details = (getattr(usage, "model_extra", None) or {}).get("completion_tokens_details")
-    thinking_tokens = (details.get("reasoning_tokens") if isinstance(details, dict)
-                       else getattr(details, "reasoning_tokens", None))
+    thinking_tokens = reasoning_tokens(usage)
 
     # If effort was sent but no thinking came back, say so; with -t, show the
     # thinking itself.
@@ -478,6 +527,8 @@ def main() -> int:
         "model": response.model,
         "effort": effort,
         "effort_scale": args.effort if scaled else None,
+        # Only when WATERMARKING is on; None leaves the field out, as with False.
+        "watermarking": True if WATERMARKING else None,
         "system_prompt": one_line(system_prompt),
         "prompt": one_line(instruction or user_prompt),
         "prompt_file": args.user,
