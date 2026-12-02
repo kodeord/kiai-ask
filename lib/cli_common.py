@@ -1,5 +1,5 @@
-# version = "1"
-# date = 2026-11-15
+# version = "2"
+# date = 2026-12-02
 #
 # Unofficial: part of a personal learning project, not affiliated with or
 # endorsed by Mistral AI or any other provider. Shared as is, without warranty of
@@ -74,7 +74,9 @@ The scripts import this from lib/, beside them. Python 3.10 or newer, standard
 library only; mistralai is imported for -A alone.
 """
 
+import argparse
 import hashlib
+import inspect
 import ipaddress
 import json
 import os
@@ -148,7 +150,15 @@ LOCAL_MODEL = os.environ.get("LOCAL_MODEL_CLI_COMMON") or "gemma4:12b-mlx"
 # scripts, and -a and -o work as before; the lines about -A in the scripts'
 # docstrings can then go.
 MISTRAL_NAMING = True
+# mistral-small-latest moves on when Mistral releases a new Small, and -A sends
+# it reasoning_effort none, which Small 4 takes. Should a later Small refuse
+# none, -A fails (HTTP 422) and the file is named by the date and time; a fixed
+# model id here that takes none then keeps -A working.
 MISTRAL_NAME_MODEL = "mistral-small-latest"   # the model for -A
+# -A sends watermarking with this value; False, so the name is not watermarked.
+# Mistral marks text only when a request asks for it. The parameter came in
+# mistralai 3.11; an older package sends nothing, which is off as well.
+MISTRAL_NAME_WATERMARKING = False
 NAME_CHARS = 2_000                  # how much of the prompt the naming model sees
 NAME_TIMEOUT_S = 60                 # the first call loads the model into memory
 # read_prompt(): how long standard input that is not the keyboard may stay
@@ -253,35 +263,60 @@ def add_common_options(parser, script: str, *, ask_above: int, thinking_help: st
         # log.txt as well. The folder as seen from the script's own: data/ unless it
         # has moved. A bare -l or -L gives "" (check_log_numbers makes it a number).
         where = os.path.relpath(log_dir or LOG_DIR, Path(script).resolve().parent)
-        answer.add_argument("-l", "--log", nargs="?", const="", metavar="N",
+        answer.add_argument("-l", "--log", nargs="?", const="", metavar="N", action=_LogOption,
                             help=f"add the date and model, the command, the first {log_chars} "
                                  f"chars of prompt and answer, and their lengths, to "
                                  f"log.md in {where}/; -l 2 to log2.md, -l 3 to "
                                  f"log3.md ...")
         answer.add_argument("-L", "--log-txt", nargs="?", const="", metavar="N",
+                            action=_LogOption,
                             help="as -l, and the same entry as plain text in log.txt "
                                  "(-L 2: log2.md and log2.txt), for Word or a plain editor")
     add_version_option(parser, script)
+
+
+_LOG_FLAGS = ("-l", "--log", "-L", "--log-txt")   # the options that log, as typed
+
+
+class _LogOption(argparse.Action):
+    """-l and -L in add_common_options(): the value as argparse reads it, and
+    whether the prompt had words when the option came, for check_log_numbers.
+    argparse puts all the words of the prompt on one side of an option."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        after = getattr(namespace, "_log_after_prompt", {})   # in the order given
+        after[self.dest] = bool(getattr(namespace, "prompt", None))
+        namespace._log_after_prompt = after
 
 
 def check_log_numbers(parser, args, words: list) -> None:
     """-l and -L take an optional number; -L is -l with a plain-text copy in
     log.txt. A word right after a bare -l or -L that is not a number belongs to
     words (the prompt), though argparse took it for the option's: it goes back
-    there. Afterwards args.log is the number for both files, or None, and
-    args.log_txt says whether -L was given. -l 2 -L logs once, to log2.md and
-    log2.txt; two different numbers stop with a message."""
-    given = {}
-    for name, flag in (("log", "-l"), ("log_txt", "-L")):
+    there, where it stood. That is before the prompt's other words when the
+    option came first (-l Summarise this), and after them when it came last
+    (Summarise -l this), as _LogOption noted; before them when nothing was
+    noted (an option the script made itself). Afterwards args.log is the number
+    for both files, or None, and args.log_txt says whether -L was given. -l 2 -L
+    logs once, to log2.md and log2.txt; two different numbers stop with a
+    message."""
+    after = getattr(args, "_log_after_prompt", {})
+    flags = {"log": "-l", "log_txt": "-L"}
+    given, before_words, after_words = {}, [], []
+    for name in [*after, *(n for n in flags if n not in after)]:   # as given on the line
+        flag = flags[name]
         value = getattr(args, name, None)
         if value and not value.isdecimal():
-            words.insert(0, value)
+            (after_words if after.get(name) else before_words).append(value)
             value = ""
         if value and int(value) < 1:
             parser.error(f"{flag} takes a number from 1: {flag} (the same as {flag} 1), "
                          f"{flag} 2, {flag} 3 ...")
         if value is not None:
             given[flag] = value
+    words[:0] = before_words
+    words.extend(after_words)
     numbers = {v for v in given.values() if v}
     if len(numbers) > 1:
         parser.error("-l and -L log to the same files: give the number once, e.g. -L 2")
@@ -331,7 +366,9 @@ def parse_common_args(parser):
     args.words, the prompt as given or, with -u, the text of its file, and
     args.prompt_sha256, the SHA-256 of that file (None without -u). The
     argument stays in args.prompt as typed, for the log. -u and a prompt
-    argument together stop as a wrong argument. -p N is written out in
+    argument together stop as a wrong argument, and so does -l or -L with
+    letters joined to it (-lx), which argparse would read as -l x. -p N is
+    written out in
     sys.argv first (expand_presets), so argparse reads the options it stands
     for, and the log shows them."""
     presets = getattr(parser, "presets", None)
@@ -345,6 +382,17 @@ def parse_common_args(parser):
     if args.max is not None and args.max < 1:
         parser.error("--max must be at least 1")
     if hasattr(args, "log"):
+        # -lx is read as -l with the value x: the x would go to the prompt, and -x
+        # would not be set. Every such word before -- was read as -l, as argparse
+        # takes no value for another option that starts with -.
+        for word in sys.argv[1:]:
+            if word == "--":
+                break
+            if re.fullmatch(r"-[lL][^\d=].*", word, re.DOTALL):
+                flag = word[:2]
+                parser.error(f"{word}: write {flag} apart from other options ({flag} -x or "
+                             f"-x{flag[1]}, not {flag}x); only a number may be joined to it, "
+                             f"as in {flag}2")
         check_log_numbers(parser, args, args.prompt)
     args.words, args.prompt_sha256 = getattr(args, "prompt", []), None
     if getattr(args, "user", None):
@@ -359,7 +407,9 @@ def _check_writable(folder: Path, flag: str) -> None:
     """Stop before anything is sent if no file can be made in folder. A folder
     not made yet is judged by the nearest one above it that exists."""
     existing = folder
-    while not existing.exists():
+    # A path whose top does not exist (a drive that is not there, on Windows)
+    # ends at a parent that is its own parent: stop there, or the loop never ends.
+    while not existing.exists() and existing != existing.parent:
         existing = existing.parent
     if not os.access(existing, os.W_OK):
         sys.exit(f"{flag}: the folder {folder} is not writable. Nothing was sent.")
@@ -379,7 +429,8 @@ def prepare_save(args, out_dir: Path | None = None) -> SaveTarget | None:
         sys.exit(2)
     if args.output is not None:
         name = args.output.strip()
-        path = Path(name).expanduser() if ("/" in name or name.startswith("~")) else folder / name
+        has_folder = "/" in name or os.sep in name or name.startswith("~")
+        path = Path(name).expanduser() if has_folder else folder / name
         # Before the suffix: once .md is added, a folder no longer looks like one.
         # The last part "", "." or ".." is a folder too, made yet or not.
         last = name.replace(os.sep, "/").rsplit("/", 1)[-1]
@@ -524,6 +575,10 @@ def _name_from_ollama(text: str, num_ctx: int | None = None) -> str:
             reply = json.load(r)
     except (OSError, ValueError) as e:   # not running, refused, timeout, HTTP error, bad JSON
         reason = getattr(e, "reason", None) or type(e).__name__
+        # An HTTP error carries its status in .code: Ollama answered, with an error.
+        code = getattr(e, "code", None)
+        if isinstance(code, int):
+            return _no_name(f"Ollama answered HTTP {code} ({reason})")
         return _no_name(f"Ollama did not answer ({reason})")
     except KeyboardInterrupt:            # Ctrl-C: the answer is saved all the same
         return _no_name("stopped with Ctrl-C")
@@ -639,7 +694,8 @@ def read_prompt(words: list, system: str | None) -> Prompt:
 
 def ask(question: str, yes: str = "y") -> bool | None:
     """Ask on the keyboard (/dev/tty), since standard input may be the text.
-    True for the answer in yes, False for anything else, None with no terminal.
+    True for the answer in yes (y also takes yes), False for anything else,
+    None with no terminal.
     Windows has no /dev/tty, so there confirm_send() says to use -y."""
     try:
         # Two handles: a terminal cannot be opened "r+", which raises an OSError
@@ -647,7 +703,8 @@ def ask(question: str, yes: str = "y") -> bool | None:
         with open("/dev/tty") as tty_in, open("/dev/tty", "w") as tty_out:
             tty_out.write(question)
             tty_out.flush()
-            return tty_in.readline().strip().lower() == yes.lower()
+            reply = tty_in.readline().strip().lower()
+            return reply == yes.lower() or (yes.lower() == "y" and reply == "yes")
     except OSError:
         return None
     except KeyboardInterrupt:
@@ -795,18 +852,30 @@ def log_run(model: str, prompt_words: list, sent: str, answer: str,
     as well, under a line of dashes with the date, time and model, with a
     line of = for the day and the legend as plain text. Only the log is cut.
     prompt_words: the prompt as given on the command line, taken out of the
-    command, wherever it stands, since it has a line of its own; -l and its
-    number go as well. -s stands as its start and length, e.g.
+    command, wherever it stands, also with -l among its words, since it has a
+    line of its own; -l and its number go as well. -s stands as its start and length, e.g.
     -s "You are a professional..." (2,026 chars). A log that cannot be written
     says so on the screen; the answer is out already."""
     n = len(prompt_words)
-    i = next((i for i in range(len(sys.argv) - n, 0, -1)
-              if sys.argv[i:i + n] == prompt_words), None)
-    words = sys.argv[1:] if i is None else sys.argv[1:i] + sys.argv[i + n:]
+
+    def find(argv: list) -> int | None:   # where the prompt starts in argv, from the end
+        return next((i for i in range(len(argv) - n, 0, -1) if argv[i:i + n] == prompt_words),
+                    None)
+
+    argv = sys.argv
+    i = find(argv)
+    if i is None:
+        # A word after a bare -l or -L went back to the prompt (check_log_numbers),
+        # so the option stood among its words: look again without such an option.
+        argv = [a for k, a in enumerate(sys.argv)
+                if not (a in _LOG_FLAGS and sys.argv[k + 1:k + 2]
+                        and not sys.argv[k + 1].isdecimal())]
+        i = find(argv)
+    words = argv[1:] if i is None else argv[1:i] + argv[i + n:]
     gone = {j for j, a in enumerate(words)
-            if a in ("-l", "--log", "-L", "--log-txt", "--")
+            if a in (*_LOG_FLAGS, "--")
             or re.fullmatch(r"-[lL]\d+|--log(-txt)?=\S*", a)
-            or (j and words[j - 1] in ("-l", "--log", "-L", "--log-txt") and a.isdecimal())}
+            or (j and words[j - 1] in _LOG_FLAGS and a.isdecimal())}
     def shown(j: int, a: str) -> str:
         # -s as its start and length, also written --system=TEXT or -sTEXT: a
         # system prompt from a file would fill the entry.
@@ -866,8 +935,13 @@ def api_error(e: Exception, key: str, model: str) -> str:
         return f"401: the key was refused. Check what {key} holds."
     if status == 403:
         return f"403: the key may not use {model}: {text}"
+    if status == 402:   # Mistral: an account without credits or a plan with API use
+        return (f"402: the account cannot pay for API use (no credits, or no plan "
+                f"that includes it): {text}")
     if status == 404:
         return f"404: {text}"
+    if status == 429:
+        return f"429: too many requests, or a limit or quota on the account: {text}"
     if status:
         return f"HTTP {status}: {text}"
     return f"No answer from the API ({type(e).__name__}): {text}"
@@ -896,13 +970,19 @@ def _name_from_mistral(text: str) -> str:
     try:
         from mistralai.client import Mistral  # as in the scripts
         client = Mistral(api_key=os.environ["MISTRAL_API_KEY"].strip(), timeout_ms=30_000)
+        # watermarking where the SDK knows it (3.11 and newer). The scripts other than
+        # mis_ask.py may have an older one; it sends nothing, also off at Mistral, so
+        # the name comes all the same.
+        mark = ({"watermarking": MISTRAL_NAME_WATERMARKING}
+                if "watermarking" in inspect.signature(client.chat.complete).parameters else {})
         r = client.chat.complete(
             model=MISTRAL_NAME_MODEL, max_tokens=30,
             # Small 4 takes none or high, and what it does without the setting
             # is not documented. The 30 tokens are for the name, not for thinking.
             reasoning_effort="none",
             messages=[{"role": "system", "content": MISTRAL_NAME_SYSTEM},
-                      {"role": "user", "content": text[:NAME_CHARS]}])
+                      {"role": "user", "content": text[:NAME_CHARS]}],
+            **mark)
     except Exception as e:   # no SDK, no network, a refused key: the answer is saved all the same
         reason = getattr(e, "status_code", None) or type(e).__name__
         return _no_name(f"Mistral gave no name ({reason})")
